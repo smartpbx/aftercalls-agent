@@ -10,6 +10,8 @@ commands.allow = [
   "is_recording",
   "is_processing",
   "busy_detail",
+  "hold_for_update",
+  "release_update_hold",
   "confirm_quit",
   "select_import_file",
   "process_imported_file",

@@ -619,17 +619,48 @@ async fn run_relay_inner(
 
     // Stop signalled — writer/reader observe the same watch and wind down.
     drop(stt);
-    if tokio::time::timeout(RELAY_TASK_DRAIN_TIMEOUT, async {
-        let _ = tokio::join!(&mut reader, &mut writer);
-    })
-    .await
-    .is_err()
-    {
-        reader.abort();
-        writer.abort();
-        let _ = tokio::join!(reader, writer);
-    }
+    drain_relay_tasks(reader, writer, RELAY_TASK_DRAIN_TIMEOUT).await;
     Ok(())
+}
+
+/// Wait for both relay tasks without ever polling a completed join handle twice.
+///
+/// A timeout around `join!(&mut reader, &mut writer)` is cancellation-unsafe for
+/// the handles themselves: `join!` may consume one task's output, then get
+/// dropped while the other task is still pending. Awaiting both handles again
+/// after that timeout re-polls the consumed handle and panics inside Tokio.
+async fn drain_relay_tasks<R, W>(
+    mut reader: tauri::async_runtime::JoinHandle<R>,
+    mut writer: tauri::async_runtime::JoinHandle<W>,
+    timeout: Duration,
+) -> bool
+where
+    R: Send + 'static,
+    W: Send + 'static,
+{
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut reader_done = false;
+    let mut writer_done = false;
+
+    while !reader_done || !writer_done {
+        tokio::select! {
+            _ = &mut deadline => break,
+            _ = &mut reader, if !reader_done => reader_done = true,
+            _ = &mut writer, if !writer_done => writer_done = true,
+        }
+    }
+
+    let drained = reader_done && writer_done;
+    if !reader_done {
+        reader.abort();
+        let _ = reader.await;
+    }
+    if !writer_done {
+        writer.abort();
+        let _ = writer.await;
+    }
+    drained
 }
 
 /// Per-channel resample + VAD state, created lazily as each lane's device
@@ -905,5 +936,23 @@ mod tests {
 
         let mut transient = serde_json::json!({"type": "session", "status": "error"});
         assert!(!normalize_terminal_session(&mut transient));
+    }
+
+    #[tokio::test]
+    async fn timed_drain_does_not_repoll_completed_join_handle() {
+        let completed = tauri::async_runtime::spawn(async {});
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !completed.inner().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed task should finish before the drain starts");
+
+        let stalled = tauri::async_runtime::spawn(std::future::pending::<()>());
+        assert!(
+            !drain_relay_tasks(completed, stalled, Duration::from_millis(10)).await,
+            "one stalled relay task should exercise the timeout path"
+        );
     }
 }

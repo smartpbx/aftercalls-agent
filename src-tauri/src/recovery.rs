@@ -4,9 +4,10 @@
 //! matching `status = 'complete'` call row on the backend means a
 //! previous process crashed, was force-quit, or lost its connection
 //! partway through the pipeline. We scan for these on launch, offer
-//! the user a chance to resume them (re-run the pipeline from the
-//! top — AssemblyAI + OpenAI are idempotent for our purposes). Local media is
-//! never age-deleted: a user may explicitly discard it, or a future immutable
+//! the user a chance to resume them, and re-run the pipeline from the
+//! top when backend processing is incomplete. A complete call with only a
+//! pending screen upload resumes that upload alone. Local media is never
+//! age-deleted: a user may explicitly discard it, or a future immutable
 //! backend-ready generation/hash acknowledgement may authorize cleanup.
 //!
 //! A session_dir counts as an orphan when ALL of:
@@ -424,13 +425,17 @@ pub async fn scan_orphans(app: &AppHandle) -> Vec<OrphanSession> {
     out
 }
 
-/// Kick off the normal pipeline for this session_dir. Same code path
-/// stop_recording uses, so AssemblyAI + OpenAI and upload get a fresh
-/// run — the backend create_call upsert is keyed on (org, user,
-/// session_id) so re-running just updates the existing row if there
-/// already is one.
+/// Kick off recovery for this session directory. The recovery runner re-checks
+/// backend state immediately before acting: a complete call with only pending
+/// screen media gets the screen-upload-only path, while every other orphan
+/// uses the ordinary full pipeline.
 pub async fn resume(app: AppHandle, session_dir: PathBuf) {
-    crate::pipeline::run(session_dir, app).await;
+    crate::pipeline::run_recovery_with_trigger(
+        session_dir,
+        app,
+        crate::pipeline::PipelineTrigger::User,
+    )
+    .await;
 }
 
 /// Delete the session folder on disk only after an explicit user discard or
@@ -577,7 +582,7 @@ async fn spawn_auto_resume(
     // own in-flight slot when it completes.
     let session_id_for_cleanup = session_id.clone();
     tauri::async_runtime::spawn(async move {
-        crate::pipeline::run_with_trigger(
+        crate::pipeline::run_recovery_with_trigger(
             session_dir,
             app,
             crate::pipeline::PipelineTrigger::Auto {

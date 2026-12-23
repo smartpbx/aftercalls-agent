@@ -1,4 +1,10 @@
 {
+  "0.38.0": {
+    "headline": "App updates now wait for your call to finish, and billing shows your monthly recording usage before you reach the fair-use limit.",
+    "changes": [
+      "Monthly recording usage is visible in billing. The billing card now shows recording minutes used this month and the plan's fair-use allowance, with a warning at 100%. Solo includes 1,500 recording minutes each month and Team includes 6,000 pooled minutes. Complimentary accounts remain uncapped. Changing plans now uses the existing billing account and never starts a second free trial."
+    ]
+  },
   "0.37.0": {
     "headline": "Phone calls from SmartPBX can now import themselves for the people who want them, imported calls can land in your Obsidian vault, and importing a recent phone call works again.",
     "changes": [
@@ -255,7 +261,7 @@
   "0.9.6": {
     "headline": "Canadian privacy on the homepage, clearer single sign-on help, quieter desktop update prompt, behind-the-scenes hardening",
     "changes": [
-      "Homepage now leads with our Canadian privacy posture. The features grid on aftercalls.io now leads with a Canadian-privacy section: recordings are stored in Toronto, we publish full PIPEDA and Quebec Law 25 disclosures, and your audio is never used to train AI — ours or anyone else's. The big button at the top of the page now says Request access (and opens an email to us) — most first-time visitors don't have an invite yet, so bouncing them to a sign-in page didn't make sense. Sign in is still right next to it for people who already have accounts.",
+      "Homepage now leads with our Canadian privacy posture. The features grid on aftercalls.io now leads with a Canadian-privacy section: recordings are stored in Toronto, we publish full PIPEDA and Quebec Law 25 disclosures, and aftercalls does not use your audio to train AI. During transcription and summarization, audio is processed by U.S.-based sub-processors under contractual data-protection terms. The big button at the top of the page now says Request access (and opens an email to us) — most first-time visitors don't have an invite yet, so bouncing them to a sign-in page didn't make sense. Sign in is still right next to it for people who already have accounts.",
       "Clearer help instructions for signing in with single sign-on. If your team uses single sign-on, the help page now has a short paragraph that walks you through it: open the login page, click Sign in with single sign-on, pick your provider, done. The longer setup instructions for whoever's running aftercalls (registering provider apps, setting environment variables) are now clearly separated below, so you don't have to scroll past them. The help sidebar also picks up an Integrations group with links to the Zoho CRM and Zoho Meeting setup pages.",
       "Desktop app: quieter update prompt, tidier post-recording buttons, screen-reader friendly notes. On the desktop app: clicking Later on the update prompt now keeps it quiet for 4 hours instead of an hour, so it doesn't keep nagging you about the same release. After you stop a recording, Open in app stays as the obvious next button and Open on web shrinks to a small icon next to it — one clear primary action instead of two competing ones. Screen-reader users now hear the elapsed time of an in-progress note announced once a minute, and you can keyboard-tab through the release-notes pop-up without the focus jumping out. The Form button on the report-issue screen now reads Open report."
     ]

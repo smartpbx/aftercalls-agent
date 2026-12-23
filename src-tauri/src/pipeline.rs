@@ -118,7 +118,14 @@ impl PipelineTrigger {
 
 pub async fn run(session_dir: PathBuf, app: AppHandle) {
     let rolling = RollingFinalizationReport::conservative(&session_dir);
-    run_with_trigger_and_report(session_dir, app, PipelineTrigger::User, rolling).await
+    run_with_trigger_and_report(
+        session_dir,
+        app,
+        PipelineTrigger::User,
+        rolling,
+        PipelineRun::Full,
+    )
+    .await
 }
 
 /// Entry point used only by the live Stop path. Unlike recovery/import runs,
@@ -129,16 +136,33 @@ pub async fn run_after_stop(
     app: AppHandle,
     rolling: RollingFinalizationReport,
 ) {
-    run_with_trigger_and_report(session_dir, app, PipelineTrigger::User, rolling).await
+    run_with_trigger_and_report(
+        session_dir,
+        app,
+        PipelineTrigger::User,
+        rolling,
+        PipelineRun::Full,
+    )
+    .await
 }
 
-pub async fn run_with_trigger(
+/// Recovery entry point. Before re-running the full pipeline, re-check the
+/// backend row and local media intent. A complete call whose only unfinished
+/// client work is screen media must never re-enter `run_inner` and repost its
+/// empty create-call payload.
+pub async fn run_recovery_with_trigger(
     session_dir: PathBuf,
     app: AppHandle,
     trigger: PipelineTrigger,
 ) {
     let rolling = RollingFinalizationReport::conservative(&session_dir);
-    run_with_trigger_and_report(session_dir, app, trigger, rolling).await
+    run_with_trigger_and_report(session_dir, app, trigger, rolling, PipelineRun::Recovery).await
+}
+
+#[derive(Clone, Copy)]
+enum PipelineRun {
+    Full,
+    Recovery,
 }
 
 async fn run_with_trigger_and_report(
@@ -146,6 +170,7 @@ async fn run_with_trigger_and_report(
     app: AppHandle,
     trigger: PipelineTrigger,
     rolling: RollingFinalizationReport,
+    run: PipelineRun,
 ) {
     PIPELINE_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     // Scope guard in case any early-return is introduced later —
@@ -202,7 +227,11 @@ async fn run_with_trigger_and_report(
             },
         );
     }
-    match run_inner(&session_dir, &app, &rolling).await {
+    let result = match run {
+        PipelineRun::Full => run_inner(&session_dir, &app, &rolling).await,
+        PipelineRun::Recovery => run_recovery_inner(&session_dir, &app, &rolling).await,
+    };
+    match result {
         Ok((note_path, call_id)) => {
             let note_str = note_path.to_string_lossy().into_owned();
             notify_done(&app, &note_path);
@@ -259,6 +288,97 @@ async fn run_with_trigger_and_report(
     let _ = crate::telemetry::flush_now().await;
     let pipeline_still_active = guard.finish() > 0;
     crate::tray_refresh_after_pipeline(&app, pipeline_still_active);
+}
+
+async fn run_recovery_inner(
+    session_dir: &Path,
+    app: &AppHandle,
+    rolling: &RollingFinalizationReport,
+) -> Result<(PathBuf, String)> {
+    let manifest = crate::media_manifest::read(session_dir)?;
+    if !manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.has_only_screen_client_pending_media())
+    {
+        return run_inner(session_dir, app, rolling).await;
+    }
+
+    let config = Config::load()?;
+    let backend = config
+        .backend
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no backend configured in config.toml"))?;
+    let session_id = session_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("recovery session directory has no UTF-8 session id")?;
+    let call = portal::get_call_by_session(backend, session_id)
+        .await
+        .context("check backend call before recovery")?;
+
+    match call
+        .as_ref()
+        .and_then(|call| call.get("status"))
+        .and_then(|status| status.as_str())
+    {
+        Some("complete") => {
+            let call_id = call
+                .as_ref()
+                .and_then(|call| call.get("id"))
+                .and_then(|id| id.as_str())
+                .context("complete call lookup omitted its id")?;
+            run_screen_upload_only(session_dir, app, backend, call_id).await
+        }
+        // The row is absent or still in a non-terminal pipeline state. Those
+        // sessions need the ordinary full recovery path.
+        _ => run_inner(session_dir, app, rolling).await,
+    }
+}
+
+async fn run_screen_upload_only(
+    session_dir: &Path,
+    app: &AppHandle,
+    backend: &crate::config::Backend,
+    call_id: &str,
+) -> Result<(PathBuf, String)> {
+    emit(app, PipelineEvent::Uploading);
+    let guard = RetryGuard::new();
+    // Preserve the same identity fence as the full pipeline: never upload
+    // local private media before proving this session is bound to the backend
+    // call returned by the session lookup.
+    crate::media_manifest::bind_call(session_dir, call_id)
+        .context("bind screen-only recovery to backend call")?;
+    let session_id = session_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+
+    match upload::upload_screen_recording(
+        session_dir,
+        call_id,
+        backend,
+        &guard,
+        session_id.as_deref(),
+    )
+    .await
+    {
+        Ok(upload::ScreenUploadOutcome::NotPresent) => {}
+        Ok(upload::ScreenUploadOutcome::ReadyAcknowledged { generation_id }) => {
+            eprintln!(
+                "aftercalls: recovery uploaded screen generation {generation_id} without re-running the completed call"
+            );
+        }
+        Ok(upload::ScreenUploadOutcome::Finalizing { generation_id }) => {
+            eprintln!(
+                "aftercalls: recovery uploaded screen generation {generation_id}; backend validation continues"
+            );
+        }
+        Err(error) => return Err(error.context("screen-only recovery remains pending")),
+    }
+
+    crate::media_manifest::mark_pipeline_complete(session_dir, call_id)
+        .context("complete local checkpoint after screen-only recovery")?;
+    Ok((session_dir.to_path_buf(), call_id.to_string()))
 }
 
 async fn run_inner(
@@ -750,10 +870,20 @@ async fn ensure_track_opus(
     }
 
     let owned_session = session_dir.to_path_buf();
-    let encoded =
-        tokio::task::spawn_blocking(move || fallback_encode_track(&owned_session, track))
-            .await
-            .context("join fallback audio encoder")?;
+    let encoded = tokio::task::spawn_blocking(move || -> Result<_> {
+        let wav = owned_session.join(format!("{track}.wav"));
+        // A forced quit can leave hound's placeholder zero lengths in the
+        // header even though flushed sample bytes are present. Repair before
+        // the empty-file classification or fallback encoder can discard the
+        // user's recorded track as NotRecorded.
+        if wav.exists() && crate::rolling_encode::wav_is_empty(&wav) {
+            crate::recorder::repair_unfinalized_wav_header(&wav)
+                .with_context(|| format!("repair unfinalized {track} WAV"))?;
+        }
+        Ok(fallback_encode_track(&owned_session, track))
+    })
+    .await
+    .context("join fallback audio encoder")??;
     match encoded.state {
         TrackPublicationState::Published => {
             let opus_path = encoded

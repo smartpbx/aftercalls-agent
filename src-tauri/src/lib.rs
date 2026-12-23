@@ -37,8 +37,9 @@ use rolling_encode::RollingEncoder;
 use screen_recorder::ScreenRecorder;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -72,7 +73,14 @@ struct RecordingLifecycle {
 struct LifecycleState {
     next_generation: u64,
     active: Option<LifecycleToken>,
+    /// Set while an update is being applied and the process is about to exit.
+    update_hold: Option<Instant>,
 }
+
+/// Longest time an update may block new recordings. A normal install exits or
+/// releases the hold well before this; the limit only matters if the webview
+/// that took the hold went away without releasing it.
+const UPDATE_HOLD_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LifecycleToken {
@@ -97,8 +105,44 @@ impl RecordingLifecycle {
         }
     }
 
+    /// Refuse new recordings so an update can be applied, but only while no
+    /// recording is active or starting. The lifecycle mutex makes this and
+    /// `begin_start` mutually exclusive, so once it returns true no call can
+    /// begin before the process exits.
+    ///
+    /// A refusal leaves an earlier hold in place: it may belong to a restart
+    /// already in flight. Only `release_update_hold` or expiry ends a hold.
+    fn hold_for_update(&self, other_work_active: impl FnOnce() -> bool) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let held = guard.active.is_none() && !other_work_active();
+        if held {
+            guard.update_hold = Some(Instant::now());
+        }
+        held
+    }
+
+    /// Whether a start or stop is running right now. Such a transition may be
+    /// waiting for the main thread to update the tray icon, so the main thread
+    /// must not wait for it in turn.
+    fn transition_in_progress(&self) -> bool {
+        matches!(
+            self.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    fn release_update_hold(&self) {
+        self.inner.lock().unwrap().update_hold = None;
+    }
+
     fn begin_start(&self) -> Result<StartTransition<'_>, String> {
         let mut guard = self.inner.lock().unwrap();
+        if guard
+            .update_hold
+            .is_some_and(|since| since.elapsed() < UPDATE_HOLD_LIMIT)
+        {
+            return Err("aftercalls is installing an update and will restart in a moment. Start the recording again after it restarts.".into());
+        }
         if let Some(active) = &guard.active {
             return Err(format!(
                 "recording already in progress ({})",
@@ -523,7 +567,7 @@ fn spawn_max_length_watchdog(
                     None,
                     None,
                 );
-                if let Err(e) = do_stop_token(&rec, &app_for_watchdog, token.clone()) {
+                if let Err(e) = do_stop_token(&rec, &app_for_watchdog, token.clone(), true) {
                     eprintln!("aftercalls: watchdog auto-stop failed: {e}");
                 }
                 return;
@@ -844,11 +888,23 @@ pub(crate) fn do_start_self_note(state: &Recorder, app: &AppHandle) -> Result<St
 }
 
 pub(crate) fn do_stop(state: &Recorder, app: &AppHandle) -> Result<String, String> {
+    do_stop_with_handoff(state, app, true)
+}
+
+fn do_stop_for_resume(state: &Recorder, app: &AppHandle) -> Result<String, String> {
+    do_stop_with_handoff(state, app, false)
+}
+
+fn do_stop_with_handoff(
+    state: &Recorder,
+    app: &AppHandle,
+    handoff_to_pipeline: bool,
+) -> Result<String, String> {
     let token = app
         .state::<RecordingLifecycle>()
         .current_token()
         .ok_or_else(|| "no active recording".to_string())?;
-    do_stop_token(state, app, token)
+    do_stop_token(state, app, token, handoff_to_pipeline)
 }
 
 pub(crate) fn do_stop_session(
@@ -865,13 +921,14 @@ pub(crate) fn do_stop_session(
                 expected_session_dir.display()
             )
         })?;
-    do_stop_token(state, app, token)
+    do_stop_token(state, app, token, true)
 }
 
 fn do_stop_token(
     state: &Recorder,
     app: &AppHandle,
     token: LifecycleToken,
+    handoff_to_pipeline: bool,
 ) -> Result<String, String> {
     let lifecycle = app.state::<RecordingLifecycle>();
     let mut transition = lifecycle.begin_stop(&token)?;
@@ -1066,7 +1123,7 @@ fn do_stop_token(
         // Only a resolved recorder worker proves the WAV writers are closed.
         // Transport/worker errors retain the source and block a premature
         // pipeline read.
-        if recorder_report.is_some() {
+        if handoff_to_pipeline && recorder_report.is_some() {
             let rolling = rolling_report.clone().unwrap_or_else(|| {
                 rolling_encode::RollingFinalizationReport::conservative(session_dir)
             });
@@ -1119,8 +1176,16 @@ fn start_self_note(state: State<Recorder>, app: AppHandle) -> Result<String, Str
 }
 
 #[tauri::command]
-fn stop_recording(state: State<Recorder>, app: AppHandle) -> Result<String, String> {
-    do_stop(&state, &app)
+fn stop_recording(
+    state: State<Recorder>,
+    app: AppHandle,
+    defer_pipeline: Option<bool>,
+) -> Result<String, String> {
+    if defer_pipeline.unwrap_or(false) {
+        do_stop_for_resume(&state, &app)
+    } else {
+        do_stop(&state, &app)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1183,6 +1248,22 @@ fn busy_detail(state: State<Recorder>) -> BusyDetail {
         recording: state.is_active(),
         processing: pipeline::is_pipeline_active(),
     }
+}
+
+/// Take the update hold. Returns false, and leaves any call untouched, while
+/// a recording or the post-call pipeline is active. Async so that waiting for
+/// a start or stop in progress never blocks the main thread, which those
+/// transitions need for the tray icon.
+#[tauri::command]
+async fn hold_for_update(app: AppHandle) -> bool {
+    app.state::<RecordingLifecycle>().hold_for_update(|| {
+        app.state::<Recorder>().is_active() || pipeline::is_pipeline_active()
+    })
+}
+
+#[tauri::command]
+async fn release_update_hold(app: AppHandle) {
+    app.state::<RecordingLifecycle>().release_update_hold();
 }
 
 #[tauri::command]
@@ -1986,6 +2067,59 @@ mod recording_lifecycle_tests {
         let error = lifecycle.begin_start().err().expect("second start must fail");
         assert!(error.contains("already in progress"));
         assert_eq!(lifecycle.current_token(), Some(first));
+    }
+
+    #[test]
+    fn update_hold_blocks_new_recordings_until_released() {
+        let lifecycle = RecordingLifecycle::new();
+        assert!(lifecycle.hold_for_update(|| false));
+        assert!(lifecycle.begin_start().is_err());
+        lifecycle.release_update_hold();
+        assert!(lifecycle.begin_start().is_ok());
+    }
+
+    #[test]
+    fn update_hold_is_refused_while_busy_and_leaves_the_call_alone() {
+        let lifecycle = RecordingLifecycle::new();
+        // Pipeline busy: refused without taking a hold.
+        assert!(!lifecycle.hold_for_update(|| true));
+        let call = lifecycle
+            .begin_start()
+            .unwrap()
+            .commit(PathBuf::from("/recordings/call"));
+        assert!(!lifecycle.hold_for_update(|| false));
+        assert_eq!(lifecycle.current_token(), Some(call));
+    }
+
+    #[test]
+    fn refused_update_hold_keeps_the_earlier_one() {
+        let lifecycle = RecordingLifecycle::new();
+        assert!(lifecycle.hold_for_update(|| false));
+        assert!(!lifecycle.hold_for_update(|| true));
+        assert!(lifecycle.begin_start().is_err());
+        lifecycle.release_update_hold();
+        assert!(lifecycle.begin_start().is_ok());
+    }
+
+    #[test]
+    fn transition_in_progress_tracks_the_lifecycle_lock() {
+        let lifecycle = RecordingLifecycle::new();
+        assert!(!lifecycle.transition_in_progress());
+        let start = lifecycle.begin_start().unwrap();
+        assert!(lifecycle.transition_in_progress());
+        drop(start);
+        assert!(!lifecycle.transition_in_progress());
+    }
+
+    #[test]
+    fn abandoned_update_hold_expires() {
+        let lifecycle = RecordingLifecycle::new();
+        assert!(lifecycle.hold_for_update(|| false));
+        let Some(expired) = Instant::now().checked_sub(UPDATE_HOLD_LIMIT) else {
+            return; // Host booted too recently to represent the instant.
+        };
+        lifecycle.inner.lock().unwrap().update_hold = Some(expired);
+        assert!(lifecycle.begin_start().is_ok());
     }
 }
 
@@ -4728,6 +4862,75 @@ fn is_busy(app: &AppHandle) -> bool {
     pipeline_busy || recorder_busy
 }
 
+/// Stop every in-process recorder producer on its process-lifetime owner
+/// thread before committing an exit. `AppHandle::exit` terminates without
+/// running destructors, so this synchronous boundary is what finalizes hound's
+/// WAV headers and persists the media manifest for next-launch recovery.
+fn finalize_active_recording_for_exit(app: &AppHandle) {
+    let Some(recorder) = app.try_state::<Recorder>() else {
+        return;
+    };
+    if !recorder.is_active() {
+        return;
+    }
+    let session_id = recorder
+        .session_dir()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
+    if let Err(error) = do_stop_for_resume(&recorder, app) {
+        eprintln!("aftercalls: quit finalized recording with teardown issues: {error}");
+        telemetry::log(
+            "warn",
+            "recorder::quit_finalize",
+            error,
+            None,
+            session_id,
+        );
+    }
+}
+
+/// Set once an exit has started finalizing on its worker, and once that worker
+/// is done. Both stay set: the process is on its way out.
+static EXIT_FINALIZE_STARTED: AtomicBool = AtomicBool::new(false);
+static EXIT_FINALIZE_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Finalize off the main thread, then exit. A start or stop on another thread
+/// can hold the lifecycle mutex while it waits for the main thread to update
+/// the tray icon, so waiting for that mutex on the main thread would deadlock.
+fn exit_after_finalizing_recording(app: &AppHandle) {
+    if EXIT_FINALIZE_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // A panic here must not leave an app that can no longer quit.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finalize_active_recording_for_exit(&app);
+        }));
+        EXIT_FINALIZE_DONE.store(true, Ordering::SeqCst);
+        app.exit(0);
+    });
+}
+
+/// True while an exit must wait for a recording to be finalized.
+fn exit_needs_finalizing(app: &AppHandle) -> bool {
+    if EXIT_FINALIZE_DONE.load(Ordering::SeqCst) {
+        return false;
+    }
+    EXIT_FINALIZE_STARTED.load(Ordering::SeqCst)
+        || app
+            .try_state::<Recorder>()
+            .is_some_and(|recorder| recorder.is_active())
+}
+
+/// Last chance to finalize when the exit can no longer be postponed. Skipped
+/// while another thread is starting or stopping a recording: waiting for it
+/// here would hang the exit instead of saving the call.
+fn finalize_before_unpreventable_exit(app: &AppHandle) {
+    if !app.state::<RecordingLifecycle>().transition_in_progress() {
+        finalize_active_recording_for_exit(app);
+    }
+}
+
 /// Tray Quit handler with a confirm dialog when work is in flight
 /// (#62). Close-to-tray path (X button) is separate — that one
 /// intentionally never quits. Only reached from the tray "Quit"
@@ -4771,12 +4974,12 @@ fn quit_with_confirm(app: AppHandle) {
                 // Emit failed — there is no reachable UI to ask through, so
                 // honour the quit rather than trapping the user in an app that
                 // will not close.
-                app.exit(0);
+                exit_after_finalizing_recording(&app);
             }
         }
         // No main webview at all (already torn down): nothing to protect and
         // nothing to ask with.
-        None => app.exit(0),
+        None => exit_after_finalizing_recording(&app),
     }
 }
 
@@ -4784,7 +4987,7 @@ fn quit_with_confirm(app: AppHandle) {
 /// layout so it renders on every platform; this is only the commit step.
 #[tauri::command]
 fn confirm_quit(app: AppHandle) {
-    app.exit(0);
+    exit_after_finalizing_recording(&app);
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -5422,7 +5625,7 @@ mod orphan_sweep_tests {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Single-instance *must* be registered first (upstream guidance).
         // A second launch — tray double-click, CLI from a script, .desktop
         // autostart, Hyprland bind, etc. — would otherwise spawn its own
@@ -5500,6 +5703,8 @@ pub fn run() {
             is_recording,
             is_processing,
             busy_detail,
+            hold_for_update,
+            release_update_hold,
             confirm_quit,
             select_import_file,
             process_imported_file,
@@ -5846,8 +6051,34 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    // Process-wide durability backstop for exits that go through the Tauri
+    // event loop and bypass the explicit tray/sign-out helpers.
+    // It does NOT cover the Windows updater: that installer path calls
+    // `std::process::exit(0)` and emits no RunEvent. Updates are covered by
+    // `hold_for_update` instead, on every platform: no recording can be active
+    // or start while one is applied.
+    //
+    // An ordinary exit is postponed until a worker has closed the writers.
+    // `prevent_exit` is ignored for restarts, and `Exit` can arrive without an
+    // `ExitRequested` (macOS terminate), so those two finalize in place. Both
+    // are no-ops once the recorder is inactive.
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { code, api, .. }
+            if code != Some(tauri::RESTART_EXIT_CODE) =>
+        {
+            if exit_needs_finalizing(app_handle) {
+                api.prevent_exit();
+                exit_after_finalizing_recording(app_handle);
+            }
+        }
+        tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            finalize_before_unpreventable_exit(app_handle);
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]

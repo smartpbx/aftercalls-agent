@@ -1,6 +1,6 @@
 [package]
 name = "agent"
-version = "0.37.1"
+version = "0.38.0"
 description = "aftercalls desktop agent — records calls, transcribes, summarizes."
 authors = ["Clayton Mannerow <cmannerow@gmail.com>"]
 license = "LicenseRef-Proprietary"
@@ -75,7 +75,7 @@ thiserror = "1"
 # don't depend on the host's libsqlite — keeps cross-compiles to
 # Windows + macOS from special-casing system libs. `chrono` enables
 # the rfc3339 date roundtrip helpers we use for observed_apps timestamps.
-rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "chrono"] }
 # Pending-id generator for the auto-record cancel toast (#596). Pinned
 # at 0.8 to match what reqwest's deps already drag in transitively, so
 # we don't bloat the dep graph with a parallel 0.9 chain.

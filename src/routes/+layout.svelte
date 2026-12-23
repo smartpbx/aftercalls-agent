@@ -504,7 +504,16 @@
     // at-rest / error states so a newer version on the manifest
     // replaces a stale cached object (#58: user on 0.3.18 seeing a
     // "0.3.19 available" pill that never updates to 0.3.20).
-    if (updateState === "downloading") return;
+    // The same goes for a package that is downloaded or applied but still
+    // waiting for a call to end: swapping the object would drop it.
+    if (
+      updateState === "downloading" ||
+      updateState === "downloaded" ||
+      updateState === "installing" ||
+      updateState === "ready"
+    ) {
+      return;
+    }
     // #79: gate the prompt while the agent is busy (recording or the
     // post-recording pipeline is still running). We do NOT touch
     // updateAvailable / linuxUpdateAvailable when deferring — if a
@@ -681,11 +690,27 @@
   // Auto-update state. Sits in the top strip as an unobtrusive nudge, then
   // flips into a progress row while downloading, then into a restart prompt.
   let updateAvailable = $state<Update | null>(null);
-  let updateState = $state<"idle" | "downloading" | "ready" | "error">("idle");
+  // `downloaded` = the package is held in memory but not applied, because a
+  // call or its pipeline was active when the download finished. `ready` = the
+  // package is applied and only the restart is outstanding.
+  let updateState = $state<
+    "idle" | "downloading" | "downloaded" | "installing" | "ready" | "error"
+  >("idle");
+  // The Update whose bytes `updateState === "downloaded"` refers to.
+  let downloadedUpdate: Update | null = null;
   let updateError = $state("");
   let updateDownloaded = $state(0);
   let updateTotal = $state(0);
   let version = $state("");
+  // Native recorder/pipeline state, for the updater buttons only. Always
+  // copied whole from `busy_detail`, never inferred from an event payload:
+  // events say when to look, so a missed or early one cannot leave it wrong.
+  let updateInstallBlocked = $state(false);
+  let updateRelaunching = false;
+  let updateBusyRequest = 0;
+  let updateInstallHint = $derived(
+    updateInstallBlocked ? "Finish the call first" : "Install update",
+  );
   // #79: when an auto-poll lands mid-call / mid-pipeline, skip the
   // prompt and remember we owe the user a re-check. The pipeline /
   // recording-state listeners clear this and re-poll the moment work
@@ -734,6 +759,13 @@
   // between the two buttons inside the modal.
   let rnLinkBtn = $state<HTMLButtonElement | null>(null);
   let autoAckDismissBtn = $state<HTMLButtonElement | null>(null);
+  // The pipeline reports "done" slightly before it counts as idle, and an
+  // event can be missed, so keep looking while a visible button is disabled.
+  $effect(() => {
+    if (!updateAvailable || !updateInstallBlocked) return;
+    const timer = setInterval(() => void refreshUpdateBusy(), 3000);
+    return () => clearInterval(timer);
+  });
   $effect(() => {
     if (releaseNotes && rnDismissBtn) {
       rnDismissBtn.focus();
@@ -1036,6 +1068,7 @@
       (evt) => {
         const wasRecording = recording;
         recording = evt.payload.recording;
+        void refreshUpdateBusy();
         // #142 · v0.4.5 — mode rides on the event so the overlay
         // only surfaces for self-notes. Missing field (fallback
         // from an old backend) → treat as "call".
@@ -1216,6 +1249,7 @@
       // the underlying pip class doesn't shift — only the rendered
       // label swaps, per ui.md §Topstrip indicator.
       const rawStage = evt.payload.stage ?? "";
+      void refreshUpdateBusy();
       if (rawStage === "retrying" || evt.payload.retrying === true) {
         pipelineRetrying = true;
         // Don't overwrite pipelineStage — keep the prior stage so
@@ -1319,6 +1353,8 @@
         );
       }
     } catch {}
+    // Work may already be active when the layout mounts, before any event.
+    void refreshUpdateBusy();
 
     // Tray menu items that need to route: open Settings directly.
     unlistenTray = await listen<string>("tray-open", (evt) => {
@@ -1932,8 +1968,67 @@
     releaseNotes = null;
   }
 
+  // Re-read native busy state for the updater buttons. Only the newest
+  // request is applied, so a slow reply cannot overwrite a later one.
+  // Returns true when idle; a failed probe counts as busy for the caller but
+  // leaves the buttons as they were.
+  async function refreshUpdateBusy(): Promise<boolean> {
+    const request = ++updateBusyRequest;
+    try {
+      const busy = await invoke<{ recording: boolean; processing: boolean }>(
+        "busy_detail",
+      );
+      const active = busy.recording || busy.processing;
+      if (request === updateBusyRequest) updateInstallBlocked = active;
+      return !active;
+    } catch (e) {
+      console.warn("busy_detail probe for update failed", e);
+      return false;
+    }
+  }
+
+  // Ask the native side to refuse new recordings while the update is applied.
+  // False means a call or its processing is active and nothing was changed.
+  // On success the process is expected to exit; every path that does not must
+  // call `releaseUpdateHold`.
+  async function holdForUpdate(): Promise<boolean> {
+    try {
+      if (await invoke<boolean>("hold_for_update")) return true;
+    } catch (e) {
+      console.warn("hold_for_update failed", e);
+    }
+    void refreshUpdateBusy();
+    return false;
+  }
+
+  async function releaseUpdateHold() {
+    try {
+      await invoke("release_update_hold");
+    } catch (e) {
+      console.warn("release_update_hold failed", e);
+    }
+  }
+
+  function failUpdate(
+    e: unknown,
+    phase: "download" | "apply" | "relaunch",
+    targetVersion: string | undefined,
+  ) {
+    downloadedUpdate = null;
+    updateError = portalErrorToText(e);
+    updateState = "error";
+    logEvent("error", "updater::install_error", `update ${phase} threw`, {
+      phase,
+      target_version: targetVersion,
+      error: String((e as any)?.message ?? e),
+    });
+  }
+
   async function installUpdate() {
     if (!updateAvailable) return;
+    // The disabled buttons are only presentation: ask the native side before
+    // doing any updater work, so stale webview state cannot decide either way.
+    if (!(await refreshUpdateBusy())) return;
     // Re-check right before install so we install the newest version
     // currently on the manifest, not whatever was cached in the
     // Update object when the hourly poll last ran (#58). This
@@ -1952,9 +2047,9 @@
       // install something than nothing.
       console.warn("pre-install recheck failed, using cached target", e);
     }
-    // #179 — `install_start` fires once per install attempt, BEFORE
-    // downloadAndInstall. The progress + done + error events follow.
-    logEvent("info", "updater::install_start", "downloadAndInstall begin", {
+    // #179 — `install_start` fires once per install attempt, BEFORE the
+    // download. The progress + done + error events follow.
+    logEvent("info", "updater::install_start", "update download begin", {
       target_version: target.version,
     });
     updateState = "downloading";
@@ -1966,7 +2061,12 @@
     let lastEmittedPercent = -1;
     let lastEmittedAt = 0;
     try {
-      await target.downloadAndInstall((ev) => {
+      // Download and install are separate steps on purpose. On Windows the
+      // plugin's install launches the installer and calls
+      // `std::process::exit(0)` without emitting any Tauri exit event, so
+      // nothing after it, here or in Rust, can save a call that started
+      // while the package was downloading.
+      await target.download((ev) => {
         if (ev.event === "Started") {
           updateTotal = ev.data.contentLength ?? 0;
           updateDownloaded = 0;
@@ -1987,7 +2087,7 @@
               logEvent(
                 "info",
                 "updater::install_progress",
-                "downloadAndInstall progress",
+                "update download progress",
                 {
                   percent,
                   downloaded_bytes: updateDownloaded,
@@ -1996,41 +2096,71 @@
               );
             }
           }
-        } else if (ev.event === "Finished") {
-          updateState = "ready";
         }
       });
-      // downloadAndInstall returns once the new version is applied. Tell the
-      // user explicitly before we relaunch so the app doesn't just vanish.
-      // #179 — `install_done` fires AFTER downloadAndInstall returns
-      // and BEFORE relaunch, so the event lands in the buffer + has a
-      // shot at being flushed before the process exits. (relaunch is
-      // best-effort flushed via the post-relaunch process; this event
-      // is the one we'll see if relaunch itself races the flush.)
-      logEvent("info", "updater::install_done", "downloadAndInstall ok", {
-        target_version: target.version,
-        total_bytes: updateTotal,
-      });
+    } catch (e) {
+      failUpdate(e, "download", target.version);
+      return;
+    }
+    downloadedUpdate = target;
+    updateState = "downloaded";
+    await installDownloadedUpdate();
+  }
+
+  // Apply a downloaded package, but only while idle. If a call started during
+  // the download the package stays in `downloaded` with the call untouched,
+  // and the pill's Install button re-enters here once the call is finished.
+  async function installDownloadedUpdate() {
+    const target = downloadedUpdate;
+    if (!target || updateState !== "downloaded") return;
+    updateState = "installing";
+    if (!(await holdForUpdate())) {
+      updateState = "downloaded";
+      return;
+    }
+    try {
+      // Windows does not return from this call.
+      await target.install();
+    } catch (e) {
+      await releaseUpdateHold();
+      failUpdate(e, "apply", target.version);
+      return;
+    }
+    downloadedUpdate = null;
+    updateState = "ready";
+    // #179 — `install_done` fires once the package is applied and BEFORE
+    // relaunch, so the event lands in the buffer + has a shot at being
+    // flushed before the process exits. (relaunch is best-effort flushed via
+    // the post-relaunch process; this event is the one we'll see if relaunch
+    // itself races the flush.)
+    logEvent("info", "updater::install_done", "update install ok", {
+      target_version: target.version,
+      total_bytes: updateTotal,
+    });
+    await relaunchInstalledUpdate();
+  }
+
+  // Restart into an applied update. A refused hold leaves a live call
+  // recording, and the `ready` pill stays visible so the user can restart
+  // once processing finishes.
+  //
+  // Only one restart runs at a time, so a refused hold can only leave behind
+  // the one taken for the install, which is released here. A successful
+  // `relaunch` never returns, so the flag then stays set until the exit.
+  async function relaunchInstalledUpdate() {
+    if (updateRelaunching) return;
+    updateRelaunching = true;
+    if (!(await holdForUpdate())) {
+      await releaseUpdateHold();
+      updateRelaunching = false;
+      return;
+    }
+    try {
       await relaunch();
     } catch (e) {
-      // #179 — capture the phase from `updateState` BEFORE we overwrite
-      // it with "error" (otherwise every install_error would map to
-      // "apply"). "downloading" → download (the in-flight path),
-      // "ready" → relaunch (post-Finished, before relaunch resolves),
-      // anything else → apply.
-      const phase: "download" | "verify" | "apply" | "relaunch" =
-        updateState === "downloading"
-          ? "download"
-          : updateState === "ready"
-            ? "relaunch"
-            : "apply";
-      updateError = portalErrorToText(e);
-      updateState = "error";
-      logEvent("error", "updater::install_error", "downloadAndInstall threw", {
-        phase,
-        target_version: target.version,
-        error: String((e as any)?.message ?? e),
-      });
+      await releaseUpdateHold();
+      updateRelaunching = false;
+      failUpdate(e, "relaunch", updateAvailable?.version);
     }
   }
 
@@ -2063,6 +2193,7 @@
   function dismissUpdate() {
     if (updateAvailable) snoozeUpdate(updateAvailable.version);
     updateAvailable = null;
+    downloadedUpdate = null;
     updateState = "idle";
   }
 
@@ -2497,19 +2628,13 @@
 
   const signOutBusyMessage = $derived.by(() => {
     if (!signOutBusy) return "";
-    const verb =
-      signOutBusy.action === "quit"
-        ? { both: "Quitting stops both and the call will not finish.",
-            rec: "Quitting stops the recording.",
-            proc: "Quitting abandons it before it finishes." }
-        : { both: "Signing out stops both and the call will not finish.",
-            rec: "Signing out stops the recording.",
-            proc: "Signing out abandons it before it finishes." };
+    const resumeWhen =
+      signOutBusy.action === "quit" ? "next time" : "after you sign in again";
     if (signOutBusy.recording && signOutBusy.processing)
-      return `aftercalls is recording and still processing a call. ${verb.both}`;
+      return `aftercalls is recording and still processing another call. The recording will be saved and offered for resume ${resumeWhen}. The other call will stop processing and remain available to resume.`;
     if (signOutBusy.recording)
-      return `aftercalls is recording right now. ${verb.rec}`;
-    return `aftercalls is still processing a call in the background. ${verb.proc}`;
+      return `aftercalls is recording right now. The recording will be saved and offered for resume ${resumeWhen}.`;
+    return "aftercalls is still processing a call in the background. The call will stop processing and remain available to resume.";
   });
 
   const signOutBusyTitle = $derived(
@@ -2561,6 +2686,18 @@
 
   async function performSignOut() {
     signOutBusy = null;
+    // Signing out while recording is the same durability boundary as Quit:
+    // re-check live native state and close the in-process writers before
+    // revoking auth. `deferPipeline` leaves the finalized local session for
+    // recovery after the next sign-in instead of racing a new pipeline run
+    // against logout.
+    try {
+      await invoke("stop_recording", { deferPipeline: true });
+    } catch (e) {
+      if (!String(e).includes("no active recording")) {
+        console.warn("stop_recording during sign-out reported teardown issues", e);
+      }
+    }
     // #646 Layer C — stop the sweeper before the auth token goes
     // away so a stale `me` reference doesn't drive a background
     // IPC against a now-logged-out session.
@@ -2676,9 +2813,27 @@
                   {Math.min(100, Math.round((updateDownloaded / updateTotal) * 100))}%
                 {/if}
               </span>
+            {:else if updateState === "downloaded"}
+              <span class="pip done"></span>
+              <span class="update-label" title="Update downloaded">Update downloaded</span>
+              <button
+                class="update-install"
+                onclick={installDownloadedUpdate}
+                disabled={updateInstallBlocked}
+                title={updateInstallHint}
+              >Install</button>
+            {:else if updateState === "installing"}
+              <span class="pip working"></span>
+              <span class="update-label" title="Installing update…">Installing update…</span>
             {:else if updateState === "ready"}
               <span class="pip done"></span>
-              <span class="update-label" title="Restarting…">Restarting…</span>
+              <span class="update-label" title="Ready to restart">Ready to restart</span>
+              <button
+                class="update-install"
+                onclick={relaunchInstalledUpdate}
+                disabled={updateInstallBlocked}
+                title={updateInstallBlocked ? "Finish the call first" : "Restart update"}
+              >Restart</button>
             {:else if updateState === "error"}
               <span class="pip failed"></span>
               <span class="update-label" title={updateError}>Update failed</span>
@@ -2691,7 +2846,12 @@
               >
                 v{updateAvailable.version} available
               </span>
-              <button class="update-install" onclick={installUpdate}>Install</button>
+              <button
+                class="update-install"
+                onclick={installUpdate}
+                disabled={updateInstallBlocked}
+                title={updateInstallHint}
+              >Install</button>
               <button class="update-dismiss" onclick={dismissUpdate}>Later</button>
             {/if}
           </div>
@@ -3059,9 +3219,33 @@
                   {Math.min(100, Math.round((updateDownloaded / updateTotal) * 100))}%
                 {/if}
               </span>
+            {:else if updateState === "downloaded"}
+              <span class="pip done" data-tauri-drag-region></span>
+              <span class="update-label" data-tauri-drag-region title="Update downloaded"
+                >Update downloaded</span
+              >
+              <button
+                class="update-install"
+                onclick={installDownloadedUpdate}
+                disabled={updateInstallBlocked}
+                title={updateInstallHint}
+              >Install</button>
+            {:else if updateState === "installing"}
+              <span class="pip working" data-tauri-drag-region></span>
+              <span class="update-label" data-tauri-drag-region title="Installing update…"
+                >Installing update…</span
+              >
             {:else if updateState === "ready"}
               <span class="pip done" data-tauri-drag-region></span>
-              <span class="update-label" data-tauri-drag-region title="Restarting…">Restarting…</span>
+              <span class="update-label" data-tauri-drag-region title="Ready to restart"
+                >Ready to restart</span
+              >
+              <button
+                class="update-install"
+                onclick={relaunchInstalledUpdate}
+                disabled={updateInstallBlocked}
+                title={updateInstallBlocked ? "Finish the call first" : "Restart update"}
+              >Restart</button>
             {:else if updateState === "error"}
               <span class="pip failed" data-tauri-drag-region></span>
               <span class="update-label" data-tauri-drag-region title={updateError}>Update failed</span>
@@ -3075,7 +3259,12 @@
               >
                 v{updateAvailable.version} available
               </span>
-              <button class="update-install" onclick={installUpdate}>Install</button>
+              <button
+                class="update-install"
+                onclick={installUpdate}
+                disabled={updateInstallBlocked}
+                title={updateInstallHint}
+              >Install</button>
               <button class="update-dismiss" onclick={dismissUpdate}>Later</button>
             {/if}
           </div>
@@ -4063,9 +4252,13 @@
     color: var(--ink-0);
     font-weight: 600;
   }
-  .update-install:hover {
+  .update-install:hover:not(:disabled) {
     background: var(--accent-hi);
     border-color: var(--accent-hi);
+  }
+  .update-install:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
   }
   .update-dismiss:hover {
     color: var(--bone-0);

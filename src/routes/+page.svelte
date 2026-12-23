@@ -100,11 +100,10 @@
   let selfNoteShortcut = $state<string | null>("Super+Shift+N");
   let pipelineStage = $state<string>("");
   let pipelineError = $state("");
-  // #602/WS-G — set when recording creation is billing-gated (backend
-  // returns 402 `subscription_inactive`). Swaps the raw error line for a
-  // friendly "subscribe to keep recording" block; never surface the raw
-  // 402 string for this case.
+  // #602/WS-G — set when recording creation is billing-gated. Subscription
+  // and fair-use failures share status 402 but need different guidance.
   let subGate = $state(false);
+  let usageCapGate = $state(false);
 
   // #623 S-1/S-2 — macOS capture-permission pre-flight state. Capture
   // is native (cpal mic + system loopback), so macOS gates it per-app
@@ -911,6 +910,10 @@
     return /subscription_inactive/i.test(err ?? "");
   }
 
+  function isUsageCapReached(err: string): boolean {
+    return /usage_cap_reached/i.test(err ?? "");
+  }
+
   /** #498 — strip internal vendor names from a free-form error
    *  string so the user-facing surface stays vendor-opaque (per
    *  CLAUDE.md hard rule #2). Replaces the names with "the
@@ -1319,6 +1322,7 @@
       const p = evt.payload;
       pipelineError = "";
       subGate = false;
+      usageCapGate = false;
       const rawStage = p.stage ?? "";
       const retrying = rawStage === "retrying" || (p as { retrying?: boolean }).retrying === true;
       if (retrying) {
@@ -1331,7 +1335,9 @@
         pipelineRetrying = false;
       }
       if (p.stage === "failed") {
-        if (isSubscriptionInactive(p.error)) {
+        if (isUsageCapReached(p.error)) {
+          usageCapGate = true;
+        } else if (isSubscriptionInactive(p.error)) {
           // #602/WS-G — recording creation was billing-gated (402
           // subscription_inactive). Show the friendly subscribe block
           // instead of the raw 402 string; the "Failed" status row is
@@ -1405,6 +1411,7 @@
           pipelineRetrying = false;
           pipelineError = "";
           subGate = false;
+          usageCapGate = false;
           openableCallId = "";
           // Co-pilot follow-ups (D) — remember whether THIS session is a call (Rust emits
           // mode "call" / "self_note") and clear any prior ended/dismissed
@@ -1740,6 +1747,7 @@
     pipelineRetrying = false;
     pipelineError = "";
     subGate = false;
+    usageCapGate = false;
     openableCallId = "";
     // #623 S-1 — short-circuit an already-denied mic before the cue
     // and the recorder, so a blocked start costs no beep and no
@@ -1771,6 +1779,7 @@
     pipelineRetrying = false;
     pipelineError = "";
     subGate = false;
+    usageCapGate = false;
     openableCallId = "";
     // #623 S-1 — a note is mic-only, so only the mic grant gates it.
     if (!(await preflightCapturePermissions({ needsScreen: false }))) return;
@@ -1953,6 +1962,7 @@
     pipelineRetrying = false;
     pipelineError = "";
     subGate = false;
+    usageCapGate = false;
     openableCallId = "";
     try {
       sessionDir = await invoke<string>("process_imported_file", {
@@ -2764,7 +2774,7 @@
     <!-- #602/WS-G — the generic "Failed" row is suppressed when the
          failure is a billing gate; the friendly subscribe block below
          is the single, clear message for that case. -->
-    {#if pipelineStage && !subGate}
+    {#if pipelineStage && !subGate && !usageCapGate}
       <div
         class="row"
         class:row-done={pipelineStage === "done"}
@@ -2823,6 +2833,23 @@
         <div class="sub-gate-actions">
           <button type="button" class="btn primary" onclick={openBilling}>
             Subscribe <span aria-hidden="true">↗</span>
+          </button>
+        </div>
+      </div>
+    {/if}
+    {#if usageCapGate}
+      <div class="sub-gate" role="alert">
+        <div class="sub-gate-body">
+          <p class="sub-gate-title">Monthly usage limit reached</p>
+          <p class="sub-gate-text">
+            This organization has reached its monthly fair-use limit. New
+            recordings are paused; open billing to review this month's usage
+            and plan options.
+          </p>
+        </div>
+        <div class="sub-gate-actions">
+          <button type="button" class="btn primary" onclick={openBilling}>
+            Review billing <span aria-hidden="true">↗</span>
           </button>
         </div>
       </div>

@@ -1,0 +1,14 @@
+# Agent cargo-audit exceptions.
+# Reviewed: 2026-12-11. Expires: 2027-03-11.
+# The shared rationale, reachability controls, and expiry gate live in
+# ../../../.github/RUSTSEC_EXCEPTIONS.md.
+
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0548",
+]

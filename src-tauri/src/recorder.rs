@@ -5,8 +5,8 @@ use cpal::{Device, Host, SampleFormat};
 use hound::{SampleFormat as WavSampleFormat, WavSpec, WavWriter};
 use serde::Serialize;
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::BufWriter;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -724,6 +724,115 @@ fn inspect_finalized_wav(
     }
 }
 
+/// Repair a hound WAV left behind by an abrupt process exit.
+///
+/// Hound writes the RIFF/fmt/data headers before capture starts, then fills in
+/// the RIFF and data lengths only when the writer is finalized. A forced exit
+/// can therefore leave real PCM bytes after a data chunk whose declared length
+/// is zero. Recovery must not classify that file as an empty recording.
+///
+/// Returns `Ok(true)` only when both zero length fields were repaired from the
+/// bytes already on disk. A header-only WAV remains untouched and returns
+/// `Ok(false)`.
+pub(crate) fn repair_unfinalized_wav_header(path: &Path) -> Result<bool> {
+    let original_len = std::fs::metadata(path)
+        .with_context(|| format!("stat WAV for header repair {}", path.display()))?
+        .len();
+    // The shortest hound header is 44 bytes. Nothing at or below that size can
+    // contain recorded sample data.
+    if original_len <= 44 {
+        return Ok(false);
+    }
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open WAV for header repair {}", path.display()))?;
+    let mut riff = [0u8; 12];
+    file.read_exact(&mut riff)
+        .with_context(|| format!("read WAV header {}", path.display()))?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        anyhow::bail!("{} is not a RIFF/WAVE file", path.display());
+    }
+
+    let mut offset = 12u64;
+    let mut block_align = None;
+    while offset
+        .checked_add(8)
+        .is_some_and(|chunk_header_end| chunk_header_end <= original_len)
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut chunk_header = [0u8; 8];
+        file.read_exact(&mut chunk_header)?;
+        let chunk_size = u32::from_le_bytes(chunk_header[4..8].try_into().unwrap()) as u64;
+        let data_start = offset + 8;
+
+        if &chunk_header[0..4] == b"fmt " {
+            if chunk_size < 16 || data_start + 16 > original_len {
+                anyhow::bail!("{} has a truncated WAV fmt chunk", path.display());
+            }
+            let mut fmt = [0u8; 16];
+            file.read_exact(&mut fmt)?;
+            let align = u16::from_le_bytes(fmt[12..14].try_into().unwrap()) as u64;
+            if align == 0 {
+                anyhow::bail!("{} has zero WAV block alignment", path.display());
+            }
+            block_align = Some(align);
+        } else if &chunk_header[0..4] == b"data" {
+            if chunk_size != 0 {
+                return Ok(false);
+            }
+            if original_len <= data_start {
+                return Ok(false);
+            }
+
+            let align = block_align
+                .with_context(|| format!("{} has a data chunk before fmt", path.display()))?;
+            let available = original_len - data_start;
+            // A process can die between channel samples. Retain every complete
+            // frame and discard at most block_align-1 trailing bytes so the
+            // repaired file remains a valid interleaved WAV.
+            let data_len = available - (available % align);
+            if data_len == 0 {
+                return Ok(false);
+            }
+            let repaired_len = data_start + data_len;
+            let riff_len = u32::try_from(repaired_len - 8)
+                .context("repaired WAV exceeds the RIFF 32-bit size limit")?;
+            let data_len = u32::try_from(data_len)
+                .context("repaired WAV data exceeds the RIFF 32-bit size limit")?;
+
+            if repaired_len != original_len {
+                file.set_len(repaired_len)?;
+            }
+            file.seek(SeekFrom::Start(4))?;
+            file.write_all(&riff_len.to_le_bytes())?;
+            file.seek(SeekFrom::Start(offset + 4))?;
+            file.write_all(&data_len.to_le_bytes())?;
+            file.flush()?;
+            file.sync_data()?;
+            drop(file);
+
+            let reader = hound::WavReader::open(path)
+                .with_context(|| format!("verify repaired WAV {}", path.display()))?;
+            if reader.spec().sample_rate == 0 || reader.duration() == 0 {
+                anyhow::bail!("{} remained empty after WAV header repair", path.display());
+            }
+            return Ok(true);
+        }
+
+        let padded_size = chunk_size
+            .checked_add(chunk_size % 2)
+            .context("WAV chunk size overflow")?;
+        offset = data_start
+            .checked_add(padded_size)
+            .context("WAV chunk offset overflow")?;
+    }
+
+    anyhow::bail!("{} has no WAV data chunk", path.display())
+}
+
 fn build_cpal_track(
     device: &Device,
     output_path: PathBuf,
@@ -1126,6 +1235,34 @@ mod stop_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    struct ScratchWav(PathBuf);
+
+    impl ScratchWav {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            Self(std::env::temp_dir().join(format!(
+                "aftercalls-{tag}-{}-{}.wav",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::SeqCst)
+            )))
+        }
+    }
+
+    impl Drop for ScratchWav {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn zero_length_fields(path: &Path, data_len_offset: u64) {
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        file.write_all(&0u32.to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Start(data_len_offset)).unwrap();
+        file.write_all(&0u32.to_le_bytes()).unwrap();
+        file.flush().unwrap();
+    }
+
     #[test]
     fn independent_finalizer_failure_does_not_short_circuit_later_steps() {
         let ran = AtomicUsize::new(0);
@@ -1146,5 +1283,73 @@ mod stop_tests {
         assert_eq!(ran.load(Ordering::SeqCst), 3);
         assert_eq!(teardown.issues.len(), 1);
         assert_eq!(teardown.issues[0].component, "mic");
+    }
+
+    #[test]
+    fn repairs_unfinalized_pcm_header_from_file_size() {
+        let wav = ScratchWav::new("repair-pcm");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: WavSampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&wav.0, spec).unwrap();
+        for sample in 0..160i16 {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let expected_len = std::fs::metadata(&wav.0).unwrap().len();
+        zero_length_fields(&wav.0, 40);
+        assert_eq!(hound::WavReader::open(&wav.0).unwrap().duration(), 0);
+
+        assert!(repair_unfinalized_wav_header(&wav.0).unwrap());
+
+        let reader = hound::WavReader::open(&wav.0).unwrap();
+        assert_eq!(reader.duration(), 160);
+        assert_eq!(std::fs::metadata(&wav.0).unwrap().len(), expected_len);
+        let bytes = std::fs::read(&wav.0).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 356);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 320);
+    }
+
+    #[test]
+    fn repairs_unfinalized_extensible_header_at_its_data_chunk() {
+        let wav = ScratchWav::new("repair-extensible");
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: WavSampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&wav.0, spec).unwrap();
+        for sample in [1i32, -1, 2, -2, 3, -3, 4, -4] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        zero_length_fields(&wav.0, 64);
+
+        assert!(repair_unfinalized_wav_header(&wav.0).unwrap());
+
+        let reader = hound::WavReader::open(&wav.0).unwrap();
+        assert_eq!(reader.duration(), 4);
+        let bytes = std::fs::read(&wav.0).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[64..68].try_into().unwrap()), 32);
+    }
+
+    #[test]
+    fn does_not_promote_header_only_extensible_wav() {
+        let wav = ScratchWav::new("repair-empty");
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: WavSampleFormat::Int,
+        };
+        WavWriter::create(&wav.0, spec).unwrap().finalize().unwrap();
+        assert!(std::fs::metadata(&wav.0).unwrap().len() > 44);
+
+        assert!(!repair_unfinalized_wav_header(&wav.0).unwrap());
+        assert_eq!(hound::WavReader::open(&wav.0).unwrap().duration(), 0);
     }
 }
