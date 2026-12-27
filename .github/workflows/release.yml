@@ -299,10 +299,10 @@ jobs:
             - **Windows**: `.msi` or `.exe` (NSIS).
 
             ### Update
-            The app checks for new versions hourly. On Windows and the
-            Linux `.AppImage`, click **Install** to update; nothing is
-            installed until you click. `.deb` and `.rpm` installs show
-            **Get it**, which opens the downloads page.
+            The app checks for new versions hourly. If it shows **Install**,
+            click it to apply the update; nothing is installed until you do.
+            If it shows **Get it**, that opens the downloads page — the normal
+            path for `.deb` and `.rpm` installs and a fallback for older installs.
           releaseDraft: true
           prerelease: false
           # Only one matrix leg may own latest.json; parallel writes race on the
