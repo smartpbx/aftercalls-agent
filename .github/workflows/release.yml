@@ -298,8 +298,11 @@ jobs:
               `.deb` (Debian / Ubuntu / Pop), `.rpm` (Fedora / RHEL).
             - **Windows**: `.msi` or `.exe` (NSIS).
 
-            Both shipped desktop platforms auto-update from a running
-            instance (Linux updates via AppImage-in-place swap).
+            ### Update
+            The app checks for new versions hourly. If it shows **Install**,
+            click it to apply the update; nothing is installed until you do.
+            If it shows **Get it**, that opens the downloads page — the normal
+            path for `.deb` and `.rpm` installs and a fallback for older installs.
           releaseDraft: true
           prerelease: false
           # Only one matrix leg may own latest.json; parallel writes race on the
