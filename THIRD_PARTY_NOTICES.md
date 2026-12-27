@@ -102,17 +102,94 @@ Rust bindings, Apache-2.0 / MIT.
 avoid third-party CDN calls. OFL v1.1 license text is included in
 each font directory as `OFL.txt`.
 
-## marked (MIT)
-
-The web portal uses [marked](https://github.com/markedjs/marked)
-for rendering markdown in the TOS-acceptance flow. MIT-licensed.
-
 ## Sentry SDKs (MIT)
 
 The backend, web portal, and desktop agent can use
 [sentry-rust](https://github.com/getsentry/sentry-rust) and
 [@sentry/browser](https://github.com/getsentry/sentry-javascript)
 for DSN-gated diagnostic error reporting when configured.
+
+## TipTap (MIT)
+
+[TipTap](https://tiptap.dev/) powers the notes editor in the desktop
+agent and the web portal, including its core, starter-kit, link and
+placeholder extensions.
+
+## ProseMirror (MIT)
+
+[ProseMirror](https://prosemirror.net/) is the editor toolkit TipTap is
+built on. It comes with its helper libraries
+[orderedmap](https://github.com/marijnh/orderedmap),
+[rope-sequence](https://github.com/marijnh/rope-sequence) and
+[w3c-keyname](https://github.com/marijnh/w3c-keyname) (all MIT).
+
+## tiptap-markdown (MIT)
+
+[tiptap-markdown](https://github.com/aguingand/tiptap-markdown) converts
+notes to and from markdown. It brings in
+[markdown-it-task-lists](https://github.com/revin/markdown-it-task-lists)
+(ISC).
+
+## markdown-it and linkify-it (MIT)
+
+The notes editor uses
+[markdown-it](https://github.com/markdown-it/markdown-it) to read
+formatted text and
+[linkify-it](https://github.com/markdown-it/linkify-it) to recognize
+links. markdown-it brings in
+[mdurl](https://github.com/markdown-it/mdurl),
+[uc.micro](https://github.com/markdown-it/uc.micro) and
+[punycode.js](https://github.com/mathiasbynens/punycode.js) (all MIT),
+and [entities](https://github.com/fb55/entities) (BSD-2-Clause).
+
+## linkifyjs (MIT)
+
+[linkifyjs](https://github.com/nfrasser/linkifyjs) detects links typed
+into notes, as part of the TipTap link extension.
+
+## cpal and hound (Apache-2.0)
+
+The desktop agent uses [cpal](https://github.com/RustAudio/cpal) to
+record from audio devices and [hound](https://github.com/ruuda/hound) to
+read and write WAV files.
+
+## rubato and earshot (Apache-2.0 / MIT)
+
+The desktop agent uses [rubato](https://github.com/HEnquist/rubato) to
+convert audio between sample rates and
+[earshot](https://github.com/pykeio/earshot) to detect when someone is
+speaking.
+
+## tokio-tungstenite (MIT)
+
+The desktop agent uses
+[tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) for
+the live connection that carries in-call transcripts.
+
+## rusqlite (MIT) and SQLite (public domain)
+
+The desktop agent uses [rusqlite](https://github.com/rusqlite/rusqlite)
+and its libsqlite3-sys bindings (both MIT) for a local list of apps that
+have used the microphone. The build includes
+[SQLite](https://sqlite.org/copyright.html), which is in the public
+domain.
+
+## Desktop notification crates (Apache-2.0 / MIT)
+
+The desktop agent shows local notifications through
+[notify-rust](https://github.com/hoodie/notify-rust) on Linux and
+[tauri-winrt-notification](https://github.com/tauri-apps/winrt-notification)
+on Windows.
+
+## option-ext (MPL-2.0)
+
+The desktop agent includes
+[option-ext](https://github.com/soc/option-ext), unmodified, as part of
+the `dirs` crate. It is licensed under the
+[Mozilla Public License 2.0](https://www.mozilla.org/en-US/MPL/2.0/); its
+source is available from that repository and from
+[crates.io](https://crates.io/crates/option-ext/0.2.0).
+It is an exception to the licence summary under "Rust crates" above.
 
 ## Services (sub-processors, not bundled)
 
@@ -124,4 +201,4 @@ flows through them at the category level.
 
 ---
 
-Last updated: 2026-08-01.
+Last updated: 2026-12-27.
